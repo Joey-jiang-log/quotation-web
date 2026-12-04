@@ -652,20 +652,43 @@ function QuotePage({ showToast, refreshOverview }) {
     try {
       setParseState({ stage: inputMode === "text" ? "正在解析文字询价" : quoteFileType(activeFile) === "Excel" ? "正在解析 Excel" : `正在识别${quoteFileType(activeFile)}`, progress: 2 });
       const prepared = await prepareQuoteFile(activeFile, setParseState);
-      let data = await api.previewQuote(prepared.file, pricings);
+      setParseState({ stage: "正在匹配型号和价格", progress: 95 });
+      let data;
+      try {
+        data = await api.previewQuote(prepared.file, pricings);
+        if (!data.id || !Array.isArray(data.lines)) throw new Error("服务器未返回报价结果");
+      } catch (error) {
+        throw new Error(`生成报价失败：${error.message}`);
+      }
       const attachedImages = data.lines.map((line, lineIndex) => ({
         lineIndex,
         image: prepared.customerImages?.[data.sheetName]?.[line.sourceRow] || prepared.customerImagesByIndex?.[lineIndex] || "",
         validated: prepared.imageValidation === "embedded-image-column",
         status: prepared.imageStatus || "",
       })).filter((item) => item.image && item.validated);
-      if (attachedImages.length) data = await api.attachQuoteImages(data.id, attachedImages);
+      let imageWarning = prepared.imageStatus;
+      if (attachedImages.length) {
+        setParseState({ stage: "报价已生成，正在保存客户图片", progress: 98 });
+        const savedImages = new Map();
+        try {
+          await api.attachQuoteImages(data.id, attachedImages, (batch) => {
+            for (const item of batch) savedImages.set(item.lineIndex, item);
+          });
+        } catch (error) {
+          imageWarning = `已保存 ${savedImages.size}/${attachedImages.length} 张客户图片：${error.message}`;
+        }
+        data = { ...data, lines: data.lines.map((line, index) => {
+          const image = savedImages.get(index);
+          return image ? { ...line, customerImage: image.image, customerImageValidated: image.validated, customerImageStatus: image.status } : line;
+        }) };
+      }
       data = { ...data, recognition: { mode: prepared.mode, extractedRows: prepared.extractedRows } };
       setResult(data);
       setHistory((items) => [{ id: data.id, createdAt: new Date().toISOString(), data }, ...items.filter((item) => item.id !== data.id)].slice(0, 20));
       refreshOverview();
       setParseState({ stage: prepared.extractedRows ? `识别完成，共提取 ${prepared.extractedRows} 条型号` : "Excel 解析完成", progress: 100 });
-      showToast("报价已生成，可以下载结果");
+      if (imageWarning) showToast(`报价已生成；${imageWarning}`, "error");
+      else showToast("报价已生成，可以下载结果");
     }
     catch (error) { setParseState({ stage: "解析失败", progress: 0 }); showToast(error.message, "error"); }
     finally { setLoading(false); }

@@ -124,7 +124,8 @@ export function quotationApiPlugin() {
           const quoteImagesMatch = url.pathname.match(/^\/api\/quotes\/([\w-]+)\/images$/);
           if (req.method === "POST" && quoteImagesMatch) {
             const payload = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-            return sendJson(res, 200, attachQuoteImages(quoteImagesMatch[1], payload.images));
+            const result = attachQuoteImages(quoteImagesMatch[1], payload.images);
+            return sendJson(res, 200, url.searchParams.get("ack") === "1" ? { ok: true } : result);
           }
           const quoteMatch = url.pathname.match(/^\/api\/quotes\/([\w-]+)\/export$/);
           if (req.method === "GET" && quoteMatch) {

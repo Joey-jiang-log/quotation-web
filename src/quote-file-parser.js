@@ -37,7 +37,7 @@ const MAX_EXCEL_REQUEST_BYTES = 3_500_000;
 const MAX_QUOTE_ROWS = 500;
 
 async function compactExcelUpload(file, onProgress) {
-  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true, cellNF: true });
   const sheetName = workbook.SheetNames[0];
   const worksheet = workbook.Sheets[sheetName];
   if (!worksheet) throw new Error("Excel 文件中没有可读取的工作表");
@@ -326,9 +326,17 @@ export async function prepareQuoteFile(file, onProgress) {
   if (file.size > 25 * 1024 * 1024) throw new Error("文件不能超过 25MB");
   const extension = extensionOf(file.name);
   if (["xlsx", "xls"].includes(extension)) {
-    const customerImages = extension === "xlsx" ? await extractExcelRowImages(file, onProgress) : {};
+    let customerImages = {};
+    let imageStatus = "";
+    if (extension === "xlsx") {
+      try {
+        customerImages = await extractExcelRowImages(file, onProgress);
+      } catch {
+        imageStatus = "未能读取 Excel 内嵌图片";
+      }
+    }
     const uploadFile = file.size > MAX_EXCEL_REQUEST_BYTES ? await compactExcelUpload(file, onProgress) : file;
-    return { file: uploadFile, extractedRows: null, mode: "Excel", customerImages, imageValidation: "embedded-image-column", imageStatus: "" };
+    return { file: uploadFile, extractedRows: null, mode: "Excel", customerImages, imageValidation: "embedded-image-column", imageStatus };
   }
 
   onProgress?.({ stage: extension === "pdf" ? "正在读取 PDF" : ["csv", "txt"].includes(extension) ? "正在读取文字" : "正在读取图片", progress: 3 });

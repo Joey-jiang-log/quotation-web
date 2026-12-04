@@ -64,6 +64,27 @@ export default async function handler(req, res) {
   const pathname = routedPath ? `/api/${routedPath.replace(/^\/+/, "")}` : url.pathname;
   const writesSharedData = req.method !== "GET" || pathname === "/api/models/search";
   try {
+    if (req.method === "POST" && pathname === "/api/quotes/preview") {
+      let pricings;
+      try { pricings = JSON.parse(url.searchParams.get("pricings") || "null"); } catch { pricings = null; }
+      const fallbackPricing = {
+        packaging: url.searchParams.get("packaging") || "彩盒",
+        tax: url.searchParams.get("tax") || "未税",
+        tier: url.searchParams.get("tier") || "4S",
+      };
+      const buffer = await readBody(req);
+      const result = await withPersistentState(
+        () => previewQuote(buffer, fileName(req, "客户询价.xlsx"), Array.isArray(pricings) ? pricings : fallbackPricing),
+        { write: true },
+      );
+      return sendJson(res, 200, result);
+    }
+    const quoteImagesMatch = pathname.match(/^\/api\/quotes\/([\w-]+)\/images$/);
+    if (req.method === "POST" && quoteImagesMatch) {
+      const payload = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const result = await withPersistentState(() => attachQuoteImages(quoteImagesMatch[1], payload.images), { write: true });
+      return sendJson(res, 200, url.searchParams.get("ack") === "1" ? { ok: true } : result);
+    }
     return await withPersistentState(async () => {
     if (req.method === "GET" && pathname === "/api/overview") return sendJson(res, 200, getOverview());
     if (req.method === "GET" && pathname === "/api/models/search") {
@@ -103,16 +124,6 @@ export default async function handler(req, res) {
       const payload = JSON.parse((await readBody(req)).toString("utf8") || "{}");
       return sendJson(res, 200, reviewCandidate(Number(reviewMatch[1]), payload.action, payload.reviewer, payload.targetInternal, payload.selectedOeNos, payload.selectedUfNos));
     }
-    if (req.method === "POST" && pathname === "/api/quotes/preview") {
-      let pricings;
-      try { pricings = JSON.parse(url.searchParams.get("pricings") || "null"); } catch { pricings = null; }
-      const fallbackPricing = {
-        packaging: url.searchParams.get("packaging") || "彩盒",
-        tax: url.searchParams.get("tax") || "未税",
-        tier: url.searchParams.get("tier") || "4S",
-      };
-      return sendJson(res, 200, await previewQuote(await readBody(req), fileName(req, "客户询价.xlsx"), Array.isArray(pricings) ? pricings : fallbackPricing));
-    }
     const quoteSelectMatch = pathname.match(/^\/api\/quotes\/([\w-]+)\/select$/);
     if (req.method === "POST" && quoteSelectMatch) {
       const payload = JSON.parse((await readBody(req)).toString("utf8") || "{}");
@@ -127,11 +138,6 @@ export default async function handler(req, res) {
     if (req.method === "POST" && quoteSupplementMatch) {
       const payload = JSON.parse((await readBody(req)).toString("utf8") || "{}");
       return sendJson(res, 200, supplementQuoteJob(quoteSupplementMatch[1], payload.items, payload.reviewer));
-    }
-    const quoteImagesMatch = pathname.match(/^\/api\/quotes\/([\w-]+)\/images$/);
-    if (req.method === "POST" && quoteImagesMatch) {
-      const payload = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-      return sendJson(res, 200, attachQuoteImages(quoteImagesMatch[1], payload.images));
     }
     const quoteMatch = pathname.match(/^\/api\/quotes\/([\w-]+)\/export$/);
     if (req.method === "GET" && quoteMatch) {

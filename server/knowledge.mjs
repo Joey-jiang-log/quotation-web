@@ -723,6 +723,7 @@ export async function withPersistentState(callback, { write = false } = {}) {
       localRevision = Number(saved[0].revision);
       return result;
     } catch (error) {
+      localRevision = 0;
       await sql`UPDATE hifly_app_state SET lock_token=NULL, lock_expires_at=NULL WHERE id=1 AND lock_token=${token}`.catch(() => {});
       throw error;
     }
@@ -1114,7 +1115,8 @@ function existingReview(query, modelId) {
   return db.prepare("SELECT * FROM reviews WHERE query=? AND COALESCE(model_id,0)=COALESCE(?,0) AND status='待校对' ORDER BY id DESC LIMIT 1").get(query, modelId || null);
 }
 
-async function createWebReview(query, local) {
+async function createWebReview(query, local, { signal } = {}) {
+  if (signal?.aborted) return null;
   const existing = existingReview(query, local?.id);
   if (existing && String(existing.search_provider || "").startsWith(SEARCH_PROVIDER_PREFIX) && Date.now() - new Date(existing.searched_at).getTime() < 24 * 3600 * 1000) {
     const sources = json(existing.sources);
@@ -1136,6 +1138,7 @@ async function createWebReview(query, local) {
     oeNos: local?.oeNos || [],
     ufNos: local?.ufNos || [],
   });
+  if (signal?.aborted) return null;
   const oeNos = unique(web.oeNos.filter((value) => !local?.oeNos?.some((item) => normalize(item) === normalize(value))));
   const ufNos = unique(web.ufNos.filter((value) => !local?.ufNos?.some((item) => normalize(item) === normalize(value))));
   if (!web.sources.length && !oeNos.length && !ufNos.length) return { ...web, status: "搜索失败" };
@@ -1451,7 +1454,20 @@ function missingPriceIssue(prices, prefix = "已匹配内部型号") {
   return missing.length ? `${prefix}，但以下价格类型无价格：${missing.join("、")}` : "";
 }
 
-async function mapQuoteLine(input, original, pricings) {
+function quoteWebLookup(signal, task) {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const finish = (result) => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = () => finish(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve().then(() => signal.aborted ? null : task()).then(finish, () => finish(null));
+  });
+}
+
+async function mapQuoteLine(input, original, pricings, webBudget) {
   const lookup = findUniversalLocal(input, { exact: true });
   const found = lookup.models;
   const crossValidation = lookup.universal ? crossValidationFor(lookup.aliases.map((query) => ({ query, local: findLocalExact(query), webSupplement: null }))) : null;
@@ -1473,7 +1489,7 @@ async function mapQuoteLine(input, original, pricings) {
     };
   });
   const multipleImageSearch = candidateOptions.length > 1 && isValidModelInput(input)
-    ? await searchExternalModels(input, { oeNos: candidateOptions.flatMap((item) => item.oe.split(" / ")).slice(0, 6) })
+    ? await quoteWebLookup(webBudget, () => searchExternalModels(input, { oeNos: candidateOptions.flatMap((item) => item.oe.split(" / ")).slice(0, 6) }))
     : null;
   if (resolution.selected && candidateOptions.length === 1) {
     const selected = candidateOptions[0];
@@ -1504,8 +1520,8 @@ async function mapQuoteLine(input, original, pricings) {
   if (!isValidModelInput(input)) {
     return { original, input, internal: "", oe: "", uf: "", vehicle: "", vehicleEnglish: "", attribute: "", prices: emptyPrices(pricings), price: null, priceSource: "", catalogImage: "", catalogName: "", catalogSource: "", modelSource: "未匹配", reviewStatus: "", issue: "该内容不像有效型号，未发起联网搜索", candidateOptions: [], productImages: [] };
   }
-  const webSupplement = await createWebReview(input, null);
-  const issue = webSupplement?.sources?.length ? "本地型号库未匹配，已发起联网补充" : "本地与外网均未找到可靠型号";
+  const webSupplement = await quoteWebLookup(webBudget, () => createWebReview(input, null, { signal: webBudget }));
+  const issue = !webSupplement ? "本地未匹配，联网补充未完成，可通过型号查询重试" : webSupplement.sources?.length ? "本地型号库未匹配，已发起联网补充" : "本地与外网均未找到可靠型号";
   return {
     original, input, internal: "待确认", oe: webSupplement?.oeNos?.join(" / ") || "", uf: webSupplement?.ufNos?.join(" / ") || "", vehicle: "", vehicleEnglish: "", attribute: "", prices: emptyPrices(pricings), price: null,
     catalogImage: "", catalogName: "", catalogSource: "",
@@ -1543,10 +1559,12 @@ export async function previewQuote(buffer, filename, pricingInput) {
   const pricings = normalizePricings(pricingInput);
   const inquiry = detectInquirySheet(buffer);
   const sourceRows = inquiry.rows.slice(inquiry.headerRow + 1).map((row, index) => ({ row, sourceRow: inquiry.headerRow + 1 + index })).filter((item) => item.row.some((cell) => String(cell).trim()));
+  // One shared deadline keeps slow third-party searches from blocking the whole quote.
+  const webBudget = AbortSignal.timeout(12_000);
   const lines = await runPool(sourceRows.slice(0, 500), 4, async ({ row, sourceRow }) => {
     const original = Object.fromEntries(inquiry.headers.map((header, index) => [header, row[index] ?? ""]));
     const input = String(row[inquiry.modelColumn] || "").trim();
-    const line = input ? await mapQuoteLine(input, original, pricings) : { original, input: "", internal: "", oe: "", uf: "", vehicle: "", vehicleEnglish: "", attribute: "", prices: emptyPrices(pricings), price: null, priceSource: "", catalogImage: "", catalogName: "", catalogSource: "", modelSource: "未匹配", reviewStatus: "", issue: "型号为空" };
+    const line = input ? await mapQuoteLine(input, original, pricings, webBudget) : { original, input: "", internal: "", oe: "", uf: "", vehicle: "", vehicleEnglish: "", attribute: "", prices: emptyPrices(pricings), price: null, priceSource: "", catalogImage: "", catalogName: "", catalogSource: "", modelSource: "未匹配", reviewStatus: "", issue: "型号为空" };
     return { ...line, sourceRow };
   });
   const id = randomUUID();
