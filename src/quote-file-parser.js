@@ -33,6 +33,57 @@ function rowsToWorkbookFile(rows, originalFile) {
   return new File([output], originalFile.name, { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
+const MAX_EXCEL_REQUEST_BYTES = 3_500_000;
+const MAX_QUOTE_ROWS = 500;
+
+async function compactExcelUpload(file, onProgress) {
+  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+  const sheetName = workbook.SheetNames[0];
+  const worksheet = workbook.Sheets[sheetName];
+  if (!worksheet) throw new Error("Excel 文件中没有可读取的工作表");
+
+  const range = worksheet["!ref"] ? XLSX.utils.decode_range(worksheet["!ref"]) : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+  const firstDataRow = range.s.r + 15;
+  const rowsWithData = new Set();
+  for (const address of Object.keys(worksheet)) {
+    if (address.startsWith("!")) continue;
+    const cell = worksheet[address];
+    const row = XLSX.utils.decode_cell(address).r;
+    if (row < firstDataRow) continue;
+    const value = cell?.w ?? cell?.v ?? "";
+    if (String(value).trim()) rowsWithData.add(row);
+  }
+
+  const sortedRows = [...rowsWithData].sort((a, b) => a - b);
+  let lastRow = Math.min(range.e.r, firstDataRow - 1);
+  if (sortedRows.length >= MAX_QUOTE_ROWS) lastRow = sortedRows[MAX_QUOTE_ROWS - 1];
+  else if (sortedRows.length) lastRow = Math.max(lastRow, sortedRows[sortedRows.length - 1]);
+
+  for (const address of Object.keys(worksheet)) {
+    if (address.startsWith("!")) continue;
+    if (XLSX.utils.decode_cell(address).r > lastRow) delete worksheet[address];
+  }
+  worksheet["!ref"] = XLSX.utils.encode_range({ s: range.s, e: { r: lastRow, c: range.e.c } });
+  if (Array.isArray(worksheet["!rows"])) worksheet["!rows"] = worksheet["!rows"].slice(0, lastRow + 1);
+  if (Array.isArray(worksheet["!merges"])) {
+    worksheet["!merges"] = worksheet["!merges"].filter((merge) => merge.s.r <= lastRow && merge.e.r <= lastRow);
+  }
+  delete worksheet["!cols"];
+  delete worksheet["!images"];
+  delete worksheet["!drawings"];
+
+  onProgress?.({ stage: "正在压缩 Excel 上传内容", progress: 92 });
+  const compactWorkbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(compactWorkbook, worksheet, sheetName.slice(0, 31) || "Sheet1");
+  const output = XLSX.write(compactWorkbook, { type: "array", bookType: "xlsx", compression: true });
+  const compactFile = new File([output], file.name, { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  if (compactFile.size > MAX_EXCEL_REQUEST_BYTES) {
+    throw new Error("询价表有效内容仍超过线上单次上传容量，请拆分报价表后重试");
+  }
+  return compactFile;
+}
+
+
 function groupPdfTextItems(items = []) {
   const lines = [];
   const sorted = items
@@ -276,7 +327,8 @@ export async function prepareQuoteFile(file, onProgress) {
   const extension = extensionOf(file.name);
   if (["xlsx", "xls"].includes(extension)) {
     const customerImages = extension === "xlsx" ? await extractExcelRowImages(file, onProgress) : {};
-    return { file, extractedRows: null, mode: "Excel", customerImages, imageValidation: "embedded-image-column", imageStatus: "" };
+    const uploadFile = file.size > MAX_EXCEL_REQUEST_BYTES ? await compactExcelUpload(file, onProgress) : file;
+    return { file: uploadFile, extractedRows: null, mode: "Excel", customerImages, imageValidation: "embedded-image-column", imageStatus: "" };
   }
 
   onProgress?.({ stage: extension === "pdf" ? "正在读取 PDF" : ["csv", "txt"].includes(extension) ? "正在读取文字" : "正在读取图片", progress: 3 });
